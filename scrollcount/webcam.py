@@ -1,5 +1,9 @@
 """Watch the webcam, detect thumb-scroll flicks, log each one."""
 import queue
+import select
+import sys
+import termios
+import tty
 import threading
 import time
 import urllib.request
@@ -83,6 +87,15 @@ def _pusher(interval, stop):
             print("sync failed:", e)
 
 
+def _key_listener(quit_evt):
+    """Let 'q' typed in the terminal quit too (cv2 only sees keys when its window is focused)."""
+    fd = sys.stdin.fileno()
+    while not quit_evt.is_set():
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r and sys.stdin.read(1).lower() == "q":
+            quit_evt.set()
+
+
 def run(camera=0, threshold=0.35, window=0.45, cooldown=0.5, direction="up",
         dry_run=False, push_interval=300, show=True):
     landmarker = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
@@ -102,13 +115,20 @@ def run(camera=0, threshold=0.35, window=0.45, cooldown=0.5, direction="up",
     if not dry_run and push_interval > 0:
         threading.Thread(target=_pusher, args=(push_interval, stop), daemon=True).start()
 
+    quit_evt = threading.Event()
+    term_state = None
+    if sys.stdin.isatty():
+        term_state = termios.tcgetattr(sys.stdin.fileno())
+        tty.setcbreak(sys.stdin.fileno())
+        threading.Thread(target=_key_listener, args=(quit_evt,), daemon=True).start()
+
     detectors = {}
     flash_until = 0.0
     t0 = time.monotonic()
     last_ts = -1
-    print(f"watching… {'(dry run, nothing saved) ' if dry_run else ''}press q to quit")
+    print(f"watching… {'(dry run, nothing saved) ' if dry_run else ''}press q (here or in the camera window) or ctrl+c to quit")
     try:
-        while True:
+        while not quit_evt.is_set():
             ok, frame = cap.read()
             if not ok:
                 break
@@ -143,11 +163,16 @@ def run(camera=0, threshold=0.35, window=0.45, cooldown=0.5, direction="up",
                 cv2.putText(frame, f"thumb {' '.join(vs) or '-'}  thr {threshold}", (16, 72),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
                 cv2.imshow("scroll-count", frame)
-                if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
                     break
+                if cv2.getWindowProperty("scroll-count", cv2.WND_PROP_VISIBLE) < 1:
+                    break  # window closed
     except KeyboardInterrupt:
         pass
     finally:
+        quit_evt.set()
+        if term_state is not None:
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, term_state)
         stop.set()
         q.put(None)
         cap.release()
